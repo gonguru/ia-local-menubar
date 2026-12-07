@@ -85,6 +85,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var lastLogMTime: Date? = nil
     private var cachedLogTokens: Int = 0
+    private var lastLoadedModelName: String? = nil
+    private var logFloorOffset: UInt64 = 0
 
     private let isoWithFrac: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -122,9 +124,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshState(forceLogRead: true)
         schedulePolling()
 
-        // Keep LSUIElement=false in Info.plist so macOS MenuBarAgent registers the menu
-        // as visible, then switch to .accessory to hide the Dock icon cleanly.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+        // Keep LSUIElement=false in Info.plist so macOS MenuBarAgent finishes registering
+        // the status-item scene as visible, then switch to .accessory to hide the Dock icon.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
             NSApplication.shared.setActivationPolicy(.accessory)
         }
     }
@@ -224,9 +226,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lanToggleItem.target = self
         menu.addItem(lanToggleItem)
 
-        lanCopyItem = NSMenuItem(title: "Copiar URL LAN", action: #selector(copyLANURL), keyEquivalent: "")
+        lanCopyItem = NSMenuItem(title: "Copiar URL LAN (desactivada)", action: #selector(copyLANURL), keyEquivalent: "")
         lanCopyItem.target = self
-        lanCopyItem.isHidden = true
+        lanCopyItem.isEnabled = false
         menu.addItem(lanCopyItem)
 
         loginItem = NSMenuItem(title: "Abrir icono al iniciar Mac", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
@@ -359,10 +361,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         defer { try? fh.close() }
 
         let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        let maxRead: UInt64 = 65536
-        if fileSize > maxRead {
-            try? fh.seek(toOffset: fileSize - maxRead)
+        if fileSize < logFloorOffset {
+            logFloorOffset = 0
         }
+        let maxRead: UInt64 = 65536
+        let startOffset = max(logFloorOffset, fileSize > maxRead ? fileSize - maxRead : 0)
+        if startOffset >= fileSize {
+            cachedLogTokens = 0
+            return 0
+        }
+        try? fh.seek(toOffset: startOffset)
         let data = fh.readDataToEndOfFile()
         guard let text = String(data: data, encoding: .utf8) else { return cachedLogTokens }
 
@@ -379,7 +387,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     cachedLogTokens = val
                     return val
                 }
-            } else if line.contains("server_run_i: model loaded") || line.contains("Listening on ") {
+            } else if line.contains("prefix_cache.go") && line.contains("total=") {
+                if let val = extractInt(after: "total=", in: line) {
+                    cachedLogTokens = val
+                    return val
+                }
+            } else if line.contains("server_run_i: model loaded")
+                || line.contains("mlx runner is ready")
+                || line.contains("Listening on ") {
                 cachedLogTokens = 0
                 return 0
             }
@@ -460,6 +475,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 next.mode = self.readConfiguredMode()
                 if let loaded = psResponse?.models.first {
+                    if self.lastLoadedModelName != loaded.name {
+                        self.lastLoadedModelName = loaded.name
+                        self.cachedLogTokens = 0
+                        self.lastLogMTime = nil
+                        if let attrs = try? FileManager.default.attributesOfItem(atPath: self.logFile),
+                           let sz = (attrs[.size] as? NSNumber)?.uint64Value {
+                            self.logFloorOffset = sz
+                        } else {
+                            self.logFloorOffset = 0
+                        }
+                    }
                     next.isModelLoaded = true
                     next.activeModel = loaded.name
                     next.vramBytes = loaded.size_vram ?? loaded.size ?? 0
@@ -469,6 +495,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                     next.usedTokens = self.parseLatestTokensFromLog(force: forceLogRead)
                 } else {
+                    self.lastLoadedModelName = nil
+                    self.logFloorOffset = 0
                     next.isModelLoaded = false
                     next.activeModel = defaultModel
                     next.vramBytes = 0
@@ -584,8 +612,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         unloadItem.isEnabled = state.isModelLoaded && !state.isSwitching
         lanToggleItem.state = state.lanEnabled ? .on : .off
         lanToggleItem.isEnabled = !state.isSwitching
-        lanCopyItem.isHidden = !state.lanEnabled
-        lanCopyItem.title = "Copiar URL LAN (http://\(state.lanIP):11434)"
+        lanCopyItem.isEnabled = state.lanEnabled
+        lanCopyItem.title = state.lanEnabled
+            ? "Copiar URL LAN (http://\(state.lanIP):11434)"
+            : "Copiar URL LAN (desactivada)"
         loginItem.state = state.launchAtLogin ? .on : .off
     }
 

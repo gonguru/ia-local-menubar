@@ -27,7 +27,7 @@ El script `Scripts/ia-local` inicia Ollama con:
 * `OLLAMA_HOST=127.0.0.1:11434` por defecto (solo accesible localmente; cambia a `0.0.0.0:11434` solo cuando activas **Exponer en red local (LAN)**).
 * `OLLAMA_ORIGINS="chrome-untrusted://*,brave://*,chrome-extension://*"` (bloquea acceso desde sitios web externos).
 * `OLLAMA_NO_CLOUD=1` (100 % offline).
-* `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0` y `OLLAMA_CONTEXT_LENGTH=8192`.
+* `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_CONTEXT_LENGTH=8192` y `OLLAMA_MAX_LOADED_MODELS=1` (solo 1 modelo en RAM a la vez).
 
 ---
 
