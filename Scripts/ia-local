@@ -17,9 +17,35 @@ LOG_FILE="/tmp/ollama-ia-local.log"
 MODE_FILE="/tmp/ollama-ia-local.mode"
 CONFIG_DIR="$HOME/.config/ia-local"
 MODEL_FILE="$CONFIG_DIR/model"
-HOST="127.0.0.1:11434"
+LAN_FILE="$CONFIG_DIR/lan"
+PORT="11434"
+LOCAL_URL="http://127.0.0.1:$PORT"
 CTX_LEN="${IA_LOCAL_CTX_LEN:-8192}"
 NOTIFY=0
+
+is_lan_enabled() {
+  [[ -f "$LAN_FILE" ]]
+}
+
+get_bind_host() {
+  if is_lan_enabled; then
+    echo "0.0.0.0:$PORT"
+  else
+    echo "127.0.0.1:$PORT"
+  fi
+}
+
+get_lan_ip() {
+  local ip
+  for iface in en0 en1; do
+    ip="$(/usr/sbin/ipconfig getifaddr "$iface" 2>/dev/null || true)"
+    if [[ -n "$ip" ]]; then
+      echo "$ip"
+      return 0
+    fi
+  done
+  echo "127.0.0.1"
+}
 
 for arg in "$@"; do
   if [[ "$arg" == "--notify" ]]; then
@@ -102,8 +128,10 @@ stop_ollama() {
 launch_server() {
   local keep_alive="$1"
   local mode="$2"
+  local bind_host
+  bind_host="$(get_bind_host)"
 
-  OLLAMA_HOST="$HOST" \
+  OLLAMA_HOST="$bind_host" \
   OLLAMA_ORIGINS="chrome-untrusted://*,brave://*,chrome-extension://*" \
   OLLAMA_KEEP_ALIVE="$keep_alive" \
   OLLAMA_CONTEXT_LENGTH="$CTX_LEN" \
@@ -113,7 +141,7 @@ launch_server() {
   nohup "$OLLAMA_BIN" serve >"$LOG_FILE" 2>&1 </dev/null &
 
   for _ in {1..30}; do
-    if /usr/bin/curl -sf "http://$HOST/api/tags" >/dev/null 2>&1; then
+    if /usr/bin/curl -sf "$LOCAL_URL/api/tags" >/dev/null 2>&1; then
       echo "$mode" > "$MODE_FILE"
       return 0
     fi
@@ -127,7 +155,7 @@ launch_server() {
 warmup_model() {
   local model="$1"
   local keep_alive_json="$2"
-  /usr/bin/curl -sf "http://$HOST/api/generate" \
+  /usr/bin/curl -sf "$LOCAL_URL/api/generate" \
     -H "Content-Type: application/json" \
     -d "{\"model\":\"$model\",\"keep_alive\":$keep_alive_json}" >/dev/null 2>&1 || true
 }
@@ -185,6 +213,39 @@ unload_models() {
   echo "Modelo $model descargado de la RAM."
 }
 
+apply_lan_change() {
+  local prev_mode
+  prev_mode="$(current_mode)"
+  if [[ "$prev_mode" == "green" ]]; then
+    stop_ollama >/dev/null
+    start_green >/dev/null
+  elif [[ "$prev_mode" == "yellow" ]]; then
+    local had_model=0
+    if /usr/bin/curl -sf "$LOCAL_URL/api/ps" 2>/dev/null | grep -q '"name"'; then
+      had_model=1
+    fi
+    stop_ollama >/dev/null
+    launch_server "5m" "yellow"
+    if [[ "$had_model" -eq 1 ]]; then
+      warmup_model "$(get_default_model)" "\"5m\""
+    fi
+  fi
+}
+
+set_lan() {
+  local enable="$1"
+  mkdir -p "$CONFIG_DIR"
+  if [[ "$enable" == "1" ]]; then
+    touch "$LAN_FILE"
+    apply_lan_change
+    echo "Red local (LAN) ACTIVADA: http://$(get_lan_ip):$PORT"
+  else
+    rm -f "$LAN_FILE"
+    apply_lan_change
+    echo "Red local (LAN) DESACTIVADA (solo 127.0.0.1:$PORT)."
+  fi
+}
+
 case "$CMD" in
   green|always|research)
     start_green
@@ -197,6 +258,19 @@ case "$CMD" in
     ;;
   unload)
     unload_models
+    ;;
+  lan-on)
+    set_lan 1
+    ;;
+  lan-off)
+    set_lan 0
+    ;;
+  lan-toggle)
+    if is_lan_enabled; then
+      set_lan 0
+    else
+      set_lan 1
+    fi
     ;;
   set-model)
     if [[ -z "${2:-}" ]]; then
@@ -216,9 +290,13 @@ case "$CMD" in
     ;;
   status)
     m="$(current_mode)"
+    bind_label="127.0.0.1:$PORT"
+    if is_lan_enabled; then
+      bind_label="0.0.0.0:$PORT (LAN: http://$(get_lan_ip):$PORT)"
+    fi
     case "$m" in
-      green) echo "Estado: VERDE (siempre activa, http://$HOST)" ;;
-      yellow) echo "Estado: AMARILLO (modo espera 5m, http://$HOST)" ;;
+      green) echo "Estado: VERDE (siempre activa, $bind_label)" ;;
+      yellow) echo "Estado: AMARILLO (modo espera 5m, $bind_label)" ;;
       red) echo "Estado: ROJO (apagada, 0% RAM / 0% CPU)" ;;
     esac
     if is_running; then
@@ -226,7 +304,7 @@ case "$CMD" in
     fi
     ;;
   *)
-    echo "Uso: ia-local [green|yellow|red|unload|set-model <modelo>|toggle|status]"
+    echo "Uso: ia-local [green|yellow|red|unload|lan-on|lan-off|lan-toggle|set-model <modelo>|toggle|status]"
     exit 1
     ;;
 esac

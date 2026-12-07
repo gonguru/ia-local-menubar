@@ -30,6 +30,8 @@ struct AppState: Equatable {
     var expiresAtSeconds: Int? = nil
     var installedModels: [String] = ["gemma3:4b"]
     var launchAtLogin: Bool = false
+    var lanEnabled: Bool = false
+    var lanIP: String = "127.0.0.1"
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -49,6 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var modelMenuItem: NSMenuItem!
     private let modelSubmenu = NSMenu()
     private var unloadItem: NSMenuItem!
+    private var lanToggleItem: NSMenuItem!
+    private var lanCopyItem: NSMenuItem!
     private var loginItem: NSMenuItem!
     private var quitItem: NSMenuItem!
 
@@ -75,6 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let modeFile = "/tmp/ollama-ia-local.mode"
     private let logFile = "/tmp/ollama-ia-local.log"
     private let configModelFile = NSString(string: "~/.config/ia-local/model").expandingTildeInPath
+    private let configLanFile = NSString(string: "~/.config/ia-local/lan").expandingTildeInPath
     private let launchAgentLabel = "local.ia-local.menubar"
     private let launchAgentPath = NSString(string: "~/Library/LaunchAgents/local.ia-local.menubar.plist").expandingTildeInPath
 
@@ -215,6 +220,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         unloadItem.isEnabled = false
         menu.addItem(unloadItem)
 
+        lanToggleItem = NSMenuItem(title: "Exponer en red local (LAN)", action: #selector(toggleLAN), keyEquivalent: "")
+        lanToggleItem.target = self
+        menu.addItem(lanToggleItem)
+
+        lanCopyItem = NSMenuItem(title: "Copiar URL LAN", action: #selector(copyLANURL), keyEquivalent: "")
+        lanCopyItem.target = self
+        lanCopyItem.isHidden = true
+        menu.addItem(lanCopyItem)
+
         loginItem = NSMenuItem(title: "Abrir icono al iniciar Mac", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         loginItem.target = self
         menu.addItem(loginItem)
@@ -260,6 +274,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } catch {
             return false
         }
+    }
+
+    private func getLocalLANIP() -> String {
+        var address = "127.0.0.1"
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return address }
+        defer { freeifaddrs(ifaddr) }
+
+        for ptr in sequence(first: firstAddr, next: { $0.pointee.ifa_next }) {
+            let iface = ptr.pointee
+            let addrFamily = iface.ifa_addr.pointee.sa_family
+            if addrFamily == UInt8(AF_INET) {
+                let name = String(cString: iface.ifa_name)
+                if name == "en0" || name == "en1" {
+                    var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(
+                        iface.ifa_addr,
+                        socklen_t(iface.ifa_addr.pointee.sa_len),
+                        &hostname,
+                        socklen_t(hostname.count),
+                        nil,
+                        0,
+                        NI_NUMERICHOST
+                    ) == 0 {
+                        let ip = String(cString: hostname)
+                        if !ip.isEmpty && ip != "127.0.0.1" {
+                            address = ip
+                            if name == "en0" { break }
+                        }
+                    }
+                }
+            }
+        }
+        return address
     }
 
     private func readDefaultModel() -> String {
@@ -331,7 +379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     cachedLogTokens = val
                     return val
                 }
-            } else if line.contains("server_run_i: model loaded") || line.contains("Listening on 127.0.0.1:11434") {
+            } else if line.contains("server_run_i: model loaded") || line.contains("Listening on ") {
                 cachedLogTokens = 0
                 return 0
             }
@@ -370,6 +418,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let installed = self.discoverInstalledModels()
             let defaultModel = self.readDefaultModel()
             let loginEnabled = FileManager.default.fileExists(atPath: self.launchAgentPath)
+            let lanEnabled = FileManager.default.fileExists(atPath: self.configLanFile)
+            let lanIP = lanEnabled ? self.getLocalLANIP() : "127.0.0.1"
             let running = self.isOllamaProcessRunning()
 
             var psResponse: OllamaPSResponse? = nil
@@ -395,6 +445,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             var next = AppState()
             next.installedModels = installed
             next.launchAtLogin = loginEnabled
+            next.lanEnabled = lanEnabled
+            next.lanIP = lanIP
 
             if !serverAlive {
                 next.mode = .red
@@ -463,11 +515,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 case .yellow:
                     button.image = dotYellow
                     button.title = " \(state.activeModel) · \(pct)%"
-                    button.toolTip = "IA Local en modo espera (descarga tras 5 min sin uso)"
+                    button.toolTip = state.lanEnabled
+                        ? "IA Local en modo espera (5m) · LAN activa (\(state.lanIP):11434)"
+                        : "IA Local en modo espera (descarga tras 5 min sin uso)"
                 case .green:
                     button.image = dotGreen
                     button.title = " \(state.activeModel) · \(pct)%"
-                    button.toolTip = "IA Local siempre activa (modo investigación)"
+                    button.toolTip = state.lanEnabled
+                        ? "IA Local siempre activa · LAN activa (\(state.lanIP):11434)"
+                        : "IA Local siempre activa (modo investigación)"
                 }
             }
         }
@@ -526,6 +582,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         unloadItem.isEnabled = state.isModelLoaded && !state.isSwitching
+        lanToggleItem.state = state.lanEnabled ? .on : .off
+        lanToggleItem.isEnabled = !state.isSwitching
+        lanCopyItem.isHidden = !state.lanEnabled
+        lanCopyItem.title = "Copiar URL LAN (http://\(state.lanIP):11434)"
         loginItem.state = state.launchAtLogin ? .on : .off
     }
 
@@ -556,6 +616,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func selectYellow() { runCLI(["yellow"]) }
     @objc private func selectRed() { runCLI(["red"]) }
     @objc private func unloadRAM() { runCLI(["unload"]) }
+    @objc private func toggleLAN() { runCLI([state.lanEnabled ? "lan-off" : "lan-on"]) }
+
+    @objc private func copyLANURL() {
+        let url = "http://\(state.lanIP):11434"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url, forType: .string)
+    }
 
     @objc private func selectModel(_ sender: NSMenuItem) {
         guard let modelName = sender.representedObject as? String else { return }

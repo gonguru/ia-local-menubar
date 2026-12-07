@@ -20,11 +20,11 @@ Diseñado para usarse junto con **Brave Leo (Bring Your Own Model)** o cualquier
   * Contexto usado en tokens y porcentaje (`tokens / 8,192`).
   * Memoria usada en GPU/RAM (GB).
   * Estado del temporizador (`Permanente` o cuenta regresiva `Descarga RAM en: Xm Ys`).
-  * Botón **Liberar RAM ahora** y opción **Abrir icono al iniciar Mac** (arranca en estado Rojo sin encender Ollama).
+  * Botón **Liberar RAM ahora**, interruptor **Exponer en red local (LAN)** (con copia rápida de la URL LAN en 1 clic cuando está activo) y opción **Abrir icono al iniciar Mac** (arranca en estado Rojo sin encender Ollama).
 
 ### Privacidad y rendimiento por defecto
 El script `Scripts/ia-local` inicia Ollama con:
-* `OLLAMA_HOST=127.0.0.1:11434` (solo accesible localmente, nunca en tu red).
+* `OLLAMA_HOST=127.0.0.1:11434` por defecto (solo accesible localmente; cambia a `0.0.0.0:11434` solo cuando activas **Exponer en red local (LAN)**).
 * `OLLAMA_ORIGINS="chrome-untrusted://*,brave://*,chrome-extension://*"` (bloquea acceso desde sitios web externos).
 * `OLLAMA_NO_CLOUD=1` (100 % offline).
 * `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0` y `OLLAMA_CONTEXT_LENGTH=8192`.
@@ -70,6 +70,29 @@ Esto compila el binario nativo en `build/IA Local.app`, empaqueta `Scripts/ia-lo
 
 ---
 
+## Uso local y en red doméstica (LAN)
+
+### Uso local (desde este Mac)
+* **Terminal interactiva:**
+  ```bash
+  ollama run gemma3:4b
+  ```
+* **API compatible con OpenAI (`curl`, Python, VS Code, Obsidian, etc.):**
+  ```bash
+  curl http://127.0.0.1:11434/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{"model":"gemma3:4b","messages":[{"role":"user","content":"Hola"}]}'
+  ```
+
+### Uso desde otros dispositivos de tu casa (LAN)
+1. Activa **`Exponer en red local (LAN)`** en el menú del semáforo (o ejecuta `ia-local lan-on`).
+2. Usa **`Copiar URL LAN`** en el menú para obtener tu dirección (ej. `http://192.168.0.105:11434`).
+3. Desde otro equipo/celular en tu misma Wi-Fi doméstica, apunta al endpoint `http://<IP-DE-TU-MAC>:11434/v1/chat/completions`.
+
+> **Seguridad:** Desactiva **Exponer en red local (LAN)** si te conectas a redes Wi-Fi públicas, ya que Ollama no exige contraseña por defecto.
+
+---
+
 ## Uso opcional desde la terminal
 
 También puedes copiar o enlazar `Scripts/ia-local` a `~/.local/bin/ia-local`:
@@ -79,8 +102,10 @@ ia-local green                 # Siempre activa (sin límite de tiempo)
 ia-local yellow                # Modo espera (auto-descarga tras 5 min)
 ia-local red                   # Apaga todo (0% RAM / 0% CPU)
 ia-local unload                # Libera RAM manteniendo el servidor en espera
+ia-local lan-on                # Expone Ollama en tu red local (0.0.0.0:11434)
+ia-local lan-off               # Vuelve a solo este Mac (127.0.0.1:11434)
 ia-local set-model gemma3:4b   # Cambia el modelo predeterminado
-ia-local status                # Muestra estado y modelos en GPU
+ia-local status                # Muestra estado, red y modelos en GPU
 ```
 
 ---
