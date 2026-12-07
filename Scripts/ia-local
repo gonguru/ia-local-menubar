@@ -1,0 +1,232 @@
+#!/bin/zsh
+set -euo pipefail
+
+find_ollama() {
+  for candidate in "/opt/homebrew/bin/ollama" "/usr/local/bin/ollama" "$(command -v ollama 2>/dev/null || true)"; do
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  echo "Error: Ollama no está instalado. Instálalo con: brew install ollama" >&2
+  exit 1
+}
+
+OLLAMA_BIN="$(find_ollama)"
+LOG_FILE="/tmp/ollama-ia-local.log"
+MODE_FILE="/tmp/ollama-ia-local.mode"
+CONFIG_DIR="$HOME/.config/ia-local"
+MODEL_FILE="$CONFIG_DIR/model"
+HOST="127.0.0.1:11434"
+CTX_LEN="${IA_LOCAL_CTX_LEN:-8192}"
+NOTIFY=0
+
+for arg in "$@"; do
+  if [[ "$arg" == "--notify" ]]; then
+    NOTIFY=1
+  fi
+done
+
+CMD="${1:-status}"
+if [[ "$CMD" == "--notify" ]]; then
+  CMD="toggle"
+fi
+
+get_default_model() {
+  if [[ -f "$MODEL_FILE" ]]; then
+    local saved
+    saved="$(tr -d '[:space:]' < "$MODEL_FILE")"
+    if [[ -n "$saved" ]]; then
+      echo "$saved"
+      return 0
+    fi
+  fi
+  echo "gemma3:4b"
+}
+
+notify() {
+  local msg="$1"
+  if [[ "$NOTIFY" -eq 1 ]]; then
+    /usr/bin/osascript -e "display notification \"$msg\" with title \"IA Local\"" >/dev/null 2>&1 || true
+  fi
+}
+
+is_running() {
+  pgrep -x ollama >/dev/null 2>&1
+}
+
+current_mode() {
+  if ! is_running; then
+    echo "red"
+    return 0
+  fi
+  if [[ -f "$MODE_FILE" ]]; then
+    local m
+    m="$(tr -d '[:space:]' < "$MODE_FILE")"
+    if [[ "$m" == "green" || "$m" == "yellow" ]]; then
+      echo "$m"
+      return 0
+    fi
+  fi
+  echo "yellow"
+}
+
+stop_ollama() {
+  rm -f "$MODE_FILE"
+  if ! is_running && ! pgrep -x llama-server >/dev/null 2>&1; then
+    echo "IA Local ya estaba en ROJO (0% RAM / 0% CPU)."
+    notify "Rojo — apagada (0% RAM / 0% CPU)."
+    return 0
+  fi
+
+  pkill -TERM -x ollama >/dev/null 2>&1 || true
+  for _ in {1..20}; do
+    if ! is_running; then
+      break
+    fi
+    sleep 0.2
+  done
+
+  if is_running; then
+    pkill -KILL -x ollama >/dev/null 2>&1 || true
+  fi
+
+  if pgrep -x llama-server >/dev/null 2>&1; then
+    pkill -TERM -x llama-server >/dev/null 2>&1 || true
+  fi
+
+  echo "IA Local APAGADA — Rojo (0% RAM / 0% CPU)."
+  notify "Rojo — apagada totalmente (0% RAM / 0% CPU)."
+}
+
+launch_server() {
+  local keep_alive="$1"
+  local mode="$2"
+
+  OLLAMA_HOST="$HOST" \
+  OLLAMA_ORIGINS="chrome-untrusted://*,brave://*,chrome-extension://*" \
+  OLLAMA_KEEP_ALIVE="$keep_alive" \
+  OLLAMA_CONTEXT_LENGTH="$CTX_LEN" \
+  OLLAMA_FLASH_ATTENTION="1" \
+  OLLAMA_KV_CACHE_TYPE="q8_0" \
+  OLLAMA_NO_CLOUD="1" \
+  nohup "$OLLAMA_BIN" serve >"$LOG_FILE" 2>&1 </dev/null &
+
+  for _ in {1..30}; do
+    if /usr/bin/curl -sf "http://$HOST/api/tags" >/dev/null 2>&1; then
+      echo "$mode" > "$MODE_FILE"
+      return 0
+    fi
+    sleep 0.2
+  done
+
+  echo "No se pudo confirmar el inicio de Ollama. Revisa $LOG_FILE" >&2
+  return 1
+}
+
+warmup_model() {
+  local model="$1"
+  local keep_alive_json="$2"
+  /usr/bin/curl -sf "http://$HOST/api/generate" \
+    -H "Content-Type: application/json" \
+    -d "{\"model\":\"$model\",\"keep_alive\":$keep_alive_json}" >/dev/null 2>&1 || true
+}
+
+start_green() {
+  local model
+  model="$(get_default_model)"
+  local prev_mode
+  prev_mode="$(current_mode)"
+
+  if [[ "$prev_mode" != "green" ]]; then
+    if is_running; then
+      stop_ollama >/dev/null
+    fi
+    launch_server "-1" "green"
+  fi
+
+  warmup_model "$model" "-1"
+  echo "IA Local VERDE — Siempre activa ($model en RAM sin límite de tiempo)."
+  notify "Verde — $model fijo en RAM (modo investigación)."
+}
+
+start_yellow() {
+  local model
+  model="$(get_default_model)"
+  local prev_mode
+  prev_mode="$(current_mode)"
+
+  if [[ "$prev_mode" != "yellow" ]]; then
+    local was_green=0
+    if [[ "$prev_mode" == "green" ]]; then
+      was_green=1
+    fi
+    if is_running; then
+      stop_ollama >/dev/null
+    fi
+    launch_server "5m" "yellow"
+    if [[ "$was_green" -eq 1 ]]; then
+      warmup_model "$model" "\"5m\""
+    fi
+  fi
+
+  echo "IA Local AMARILLO — Modo espera (se descarga de RAM tras 5 min sin uso)."
+  notify "Amarillo — modo espera (descarga tras 5 min sin uso)."
+}
+
+unload_models() {
+  if ! is_running; then
+    echo "IA Local está apagada."
+    return 0
+  fi
+  local model
+  model="$(get_default_model)"
+  warmup_model "$model" "0"
+  echo "Modelo $model descargado de la RAM."
+}
+
+case "$CMD" in
+  green|always|research)
+    start_green
+    ;;
+  yellow|standby|wait|on|start)
+    start_yellow
+    ;;
+  red|off|stop|kill)
+    stop_ollama
+    ;;
+  unload)
+    unload_models
+    ;;
+  set-model)
+    if [[ -z "${2:-}" ]]; then
+      echo "Uso: ia-local set-model <nombre_modelo>" >&2
+      exit 1
+    fi
+    mkdir -p "$CONFIG_DIR"
+    echo "$2" > "$MODEL_FILE"
+    echo "Modelo predeterminado actualizado a: $2"
+    ;;
+  toggle)
+    case "$(current_mode)" in
+      red) start_yellow ;;
+      yellow) start_green ;;
+      green) stop_ollama ;;
+    esac
+    ;;
+  status)
+    m="$(current_mode)"
+    case "$m" in
+      green) echo "Estado: VERDE (siempre activa, http://$HOST)" ;;
+      yellow) echo "Estado: AMARILLO (modo espera 5m, http://$HOST)" ;;
+      red) echo "Estado: ROJO (apagada, 0% RAM / 0% CPU)" ;;
+    esac
+    if is_running; then
+      "$OLLAMA_BIN" ps 2>/dev/null || true
+    fi
+    ;;
+  *)
+    echo "Uso: ia-local [green|yellow|red|unload|set-model <modelo>|toggle|status]"
+    exit 1
+    ;;
+esac
